@@ -25,12 +25,14 @@ FROM ghcr.io/niko1221/strata:${STRATA_TAG_CUDA13} AS strata-cuda13
 FROM ghcr.io/ggml-org/llama.cpp:${LLAMA_CPP_TAG_CUDA12} AS llama-src-cuda12
 FROM ghcr.io/ggml-org/llama.cpp:${LLAMA_CPP_TAG_CUDA13} AS llama-src-cuda13
 
-# ---- llama.cpp: take llama-server, its ggml libraries and the CUDA libraries it links to ----------------------------------
+# ---- llama.cpp: take llama-server, its ggml libraries and the NVIDIA libraries they link to ------------------------------
+# Every library that llama-server or a ggml library links to from the CUDA toolkit or NVIDIA's packages (CUDA runtime,
+# cuBLAS, NCCL, ...) is copied. The GPU driver's own libraries (libcuda, libnvidia-*) are left out: they come from the host.
 FROM llama-src-${CUDA_VARIANT} AS llama
 RUN set -e; mkdir -p /out/cuda; \
-    for f in /app/llama-server /app/libggml-cuda.so; do ldd "$f" || true; done \
+    for f in /app/llama-server /app/*.so; do ldd "$f" || true; done \
       | awk '/=> \// {print $3}' \
-      | grep -E '/libcu(dart|blas|blasLt)\.so' \
+      | grep -E '/lib(cudart|cublas|cublasLt|nccl|nvrtc|nvrtc-builtins|nvJitLink|cufft|curand|cusparse|cusolver)\.so' \
       | sort -u \
       | while read -r lib; do cp -L "$lib" /out/cuda/; done; \
     ls -l /out/cuda; \
