@@ -17,7 +17,7 @@ IMAGE TAG (Repository field): :cuda12 for Pascal / GTX 10 / Quadro P-series up t
 &#xD;
 Defaults are safe on any machine: no CPU pinning, threads and expert cache detected at start. The README lists tuned values per machine.&#xD;
 &#xD;
-Models are read from a folder you fill once (migrate-models.sh). Strata needs a one-time setup: docker exec -it llm-stack strata-setup</Overview>
+Models live in one folder per model under the Models path (see the README). Strata needs a one-time setup: docker exec -it llm-stack strata-setup</Overview>
   <Category>AI: Tools: Status:Beta</Category>
   <WebUI>http://[IP]:[PORT:8080]/ui</WebUI>
   <TemplateURL>https://raw.githubusercontent.com/bstottle/unraid-templates/main/llm-stack/llm-stack.xml</TemplateURL>
@@ -29,7 +29,7 @@ Models are read from a folder you fill once (migrate-models.sh). Strata needs a 
   <DonateLink/>
   <Requires>The Nvidia-Driver plugin: driver 575 or newer for :cuda12, 580 or newer for :cuda13. Optional CPU pinning (dual-socket servers): pin the cores of the socket the GPU is attached to (CPU Pinning, or the CPUset field) and add --cpuset-mems=N to Extra Parameters, N = that socket's NUMA node (cat /sys/bus/pci/devices/0000:BUS/numa_node). SuperTower: cores 14-27, --cpuset-mems=1.</Requires>
   <Config Name="WebUI / API port" Target="8080" Default="8089" Mode="tcp" Description="Host port for llama-swap: web UI at /ui, OpenAI-compatible API at /v1. (8080 is already used on SuperTower.)" Type="Port" Display="always" Required="true" Mask="false">8089</Config>
-  <Config Name="Models" Target="/models" Default="/mnt/cache/appdata/llm-stack/models" Mode="ro" Description="Model files, read-only. Layout: qwen4-35b-a3b/UD-Q4_K_XL/*.gguf and qwen4-35b-a3b/MTP/*.gguf (migrate-models.sh makes it). Keep it on the cache pool path, not /mnt/user." Type="Path" Display="always" Required="true" Mask="false">/mnt/cache/appdata/llm-stack/models</Config>
+  <Config Name="Models" Target="/models" Default="/mnt/cache/appdata/llm-stack/models" Mode="rw" Description="Model files, one folder per model; read/write so models can be added and removed. Layout: qwen4-35b-a3b/UD-Q4_K_XL/*.gguf and qwen4-35b-a3b/MTP/*.gguf (migrate-models.sh makes it). Keep it on the cache pool path, not /mnt/user." Type="Path" Display="always" Required="true" Mask="false">/mnt/cache/appdata/llm-stack/models</Config>
   <Config Name="Strata data" Target="/data" Default="/mnt/cache/appdata/llm-stack/strata" Mode="rw" Description="Strata's prepared files, MTP drafter, engines, presets, logs and temp files (a few GB)." Type="Path" Display="always" Required="true" Mask="false">/mnt/cache/appdata/llm-stack/strata</Config>
   <Config Name="Config" Target="/config" Default="/mnt/cache/appdata/llm-stack/config" Mode="rw" Description="llama-swap.yaml lives here (written on first start; edit it to add models)." Type="Path" Display="always" Required="true" Mask="false">/mnt/cache/appdata/llm-stack/config</Config>
   <Config Name="API key" Target="LLM_API_KEY" Default="" Mode="" Description="Required. Clients send it as 'Authorization: Bearer KEY'. Make one with: openssl rand -hex 24" Type="Variable" Display="always" Required="true" Mask="true"/>
