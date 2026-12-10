@@ -76,12 +76,46 @@ model loads.
    ```
 
    It hard-links the files out of the old Hugging Face cache (instant, no extra space), offers a SHA-256 check, and offers to
-   delete the old ggml-org Q4_K_M model. On a new machine, put the files in the same layout (see above) instead.
+   delete the old ggml-org Q4_K_M model. On a new machine, skip this: add models with `llm-stack-model` (below), and
+   remove the `qwen4-*` entries from `/config/llama-swap.yaml` unless you also put the Qwen4 files in the layout above.
 3. **Strata, once:** `docker exec -it llm-stack strata-setup`. This checks the model files once, builds Strata's MTP drafter
    (~0.9 GB download from Qwen's repo, once), installs the Qwen4 engine into `/data/components` and saves the preset `mtp`.
 4. **Open WebUI:** add an OpenAI connection `http://<server-ip>:8089/v1` with the same key. Both models appear in its list.
 5. **Old test containers and folders** (SuperTower), when everything works: `docker rm -f qwen4-test strata-test`, then
    `bash /tmp/migrate-models.sh --cleanup` (re-run the `wget` above if the server was rebooted: `/tmp` is in RAM).
+
+## Finding, adding and removing models
+
+`llm-stack-model` runs inside the container and does the looking-up for you:
+
+```sh
+docker exec llm-stack llm-stack-model search gemma 4                              # GGUF repos on Hugging Face
+docker exec llm-stack llm-stack-model inspect unsloth/gemma-4-26B-A4B-it-GGUF     # what it holds, what fits here
+docker exec -it llm-stack llm-stack-model add unsloth/gemma-4-26B-A4B-it-GGUF     # shows the plan, asks, downloads
+docker exec llm-stack llm-stack-model list
+docker exec llm-stack llm-stack-model remove gemma-4-26b-a4b -y
+```
+
+- **inspect** reads the repository's file list and the first megabytes of one model file (nothing else is downloaded) and
+  shows: the model's design (dense or MoE, experts, trained context), extra files (MTP draft layer, vision projector),
+  whether Strata can run it, this machine's GPU and RAM, and for every quant its download size, the VRAM and RAM it needs
+  here, whether it fits, and which one it recommends. The estimates are weights + KV cache + ~1.5 GB working memory.
+- **add REPO** takes the recommended quant (or `--quant Q5_K_M`), downloads it into `/models/NAME` (resumable, SHA-256
+  checked) with the MTP layer if there is one, and adds a llama.cpp entry NAME to `llama-swap.yaml`: MoE models get the
+  experts-in-RAM settings, dense models are fitted by llama.cpp. llama-swap reloads the config by itself. Options:
+  `--name`, `--ctx N` (default 32768), `--vision` (images), `--strata` (also prepare it for Strata and add `NAME-strata`;
+  only for Strata's own model families: Qwen4-35B-A3B, Qwen3.8-Flash-Next, Ling-3.2-Air, Inkling-2-Mini, Hy4-Flash),
+  `--no-config`, `-y` (no question; needed without `-it`). Gated repositories: `docker exec -e HF_TOKEN=... -it ...`.
+- **list** shows each model folder, its size and which entries use it.
+- **remove NAME -y** deletes the entries `add` made (and the Strata preset) and the folder. It refuses while a hand-written
+  entry or Strata's saved setup uses the folder (the Qwen4 folder, for example).
+
+Entries made by `add` are marked with `# >>> llm-stack-model NAME` comments; edit their flags freely but keep the markers.
+Every change is checked with `llama-swap --validate` before the file is saved. If something else shares the GPU, or the
+estimates should assume less RAM, set the template's optional `LLM_VRAM_MIB` / `LLM_RAM_MIB`.
+
+**ZFS:** if `appdata` is snapshotted or replicated (sanoid/syncoid), keep `models` on its own dataset without snapshots:
+otherwise a removed model keeps its space until the snapshots expire, and every download is replicated.
 
 ## Why starts are fast
 

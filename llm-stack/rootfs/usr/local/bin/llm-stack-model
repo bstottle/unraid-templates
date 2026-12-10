@@ -1,0 +1,876 @@
+#!/opt/strata/terminal/python/bin/python3
+"""Find, add, list and remove models in llm-stack. Run it inside the container:
+
+  docker exec llm-stack llm-stack-model search gemma 4
+  docker exec llm-stack llm-stack-model inspect unsloth/gemma-4-26B-A4B-it-GGUF
+  docker exec -it llm-stack llm-stack-model add unsloth/gemma-4-26B-A4B-it-GGUF
+  docker exec llm-stack llm-stack-model list
+  docker exec llm-stack llm-stack-model remove gemma-4-26b-a4b -y
+
+search WORDS...
+    GGUF repositories on Hugging Face matching WORDS, most downloaded first.
+
+inspect REPO [--ctx N]
+    What the repository holds and what fits this machine: every quant with its size and an estimate of the graphics
+    memory (VRAM) and RAM it needs here, the model's design (dense or MoE, experts, trained context), extra files (MTP
+    draft layer, vision projector) and whether Strata can run it. Reads only the file list and the first megabytes of
+    one model file; downloads nothing else.
+
+add REPO [--quant Q] [--name NAME] [--ctx N] [--vision] [--strata] [--no-config] [-y]
+    Pick a quant (the recommended one unless --quant), show the plan, download it into /models/NAME and add a llama.cpp
+    entry NAME to /config/llama-swap.yaml (llama-swap reloads it by itself). MoE models get the experts-in-RAM settings,
+    dense models are left to llama.cpp's own fitting; the MTP draft layer is used when the repository has one.
+      --quant Q    a quant name from `inspect`, e.g. Q5_K_M
+      --name NAME  folder and entry name (default: from the repository name)
+      --ctx N      context length (default 32768, at most the model's trained length)
+      --vision     also download the vision projector and let the model read images
+      --strata     also prepare it for Strata and add the entry NAME-strata (only for model families Strata runs)
+      --no-config  only download
+      -y           do not ask before downloading
+    Interrupted downloads resume when the same command is run again; large files are checked against the SHA-256 that
+    Hugging Face publishes. Gated repositories: docker exec -e HF_TOKEN=... llm-stack llm-stack-model add ...
+
+list
+    Every folder in /models with its size and the llama-swap entries that use it.
+
+remove NAME [-y] [--force]
+    Delete the entries `add` made for NAME (and its Strata preset) and the folder /models/NAME. Refuses while an entry
+    that `add` did not make (qwen4-llamacpp, for example) or Strata's saved setup still uses the folder.
+
+Settings (container variables): LLM_VRAM_MIB is the graphics memory the estimates assume (default: the card's total);
+LLM_RAM_MIB the RAM models may use (default: the container's memory less 8 GB for Unraid and other containers).
+"""
+import fnmatch
+import hashlib
+import json
+import os
+import re
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+MODELS = os.environ.get("LLM_STACK_MODELS", "/models")
+CONFIG = os.environ.get("LLM_STACK_CONFIG", "/config/llama-swap.yaml")
+STRATA_DATA = os.environ.get("LLM_STACK_STRATA_DATA", "/data/Strata-data")
+ENDPOINT = os.environ.get("HF_ENDPOINT", "https://huggingface.co").rstrip("/")
+TOKEN = os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN")
+CHUNK = 8 << 20
+GIB = 1 << 30
+NAME_RE = re.compile(r"^[a-z0-9][a-z0-9._-]*$")
+BEGIN = "  # >>> llm-stack-model {name}"
+END = "  # <<< llm-stack-model {name}"
+OVERHEAD = int(1.5 * GIB)          # llama.cpp compute buffers and CUDA context, roughly
+RAM_HEADROOM = 8 * GIB             # left for Unraid and other containers
+DEFAULT_CTX = 32768
+# Strata runs only its own model families (strata launch --help); a GGUF of one of these can be used with --model-path.
+STRATA_FAMILIES = {
+    "qwen4-35b-a3b": "Qwen4-35B-A3B",
+    "qwen3.8-flash-next": "Qwen3.8-Flash-Next",
+    "ling-3.2-air": "Ling-3.2-Air",
+    "inkling-2-mini": "Inkling-2-Mini",
+    "hy4-flash": "Hy4-Flash",
+}
+# Preferred quants when several fit, best first. Anything else that fits comes after these, larger first.
+PREFERRED = ["UD-Q4_K_XL", "Q4_K_M", "UD-Q5_K_XL", "Q5_K_M", "Q4_K_S", "UD-Q3_K_XL", "Q3_K_M"]
+QUANT_RE = re.compile(r"((?:UD-)?(?:I?Q\d(?:_[A-Z0-9]+)*|BF16|F16|F32|MXFP4(?:_MOE)?|NVFP4|TQ\d_\d))", re.I)
+
+
+def say(msg=""):
+    print(f"[llm-stack-model] {msg}" if msg else "", flush=True)
+
+
+def die(msg, code=1):
+    print(f"[llm-stack-model] ERROR: {msg}", file=sys.stderr, flush=True)
+    sys.exit(code)
+
+
+def gib(n):
+    return f"{n / GIB:.1f} GB"
+
+
+def human(n):
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if n < 1024 or unit == "TB":
+            return f"{n} B" if unit == "B" else f"{n:.1f} {unit}"
+        n /= 1024
+
+
+# ---- Hugging Face -------------------------------------------------------------------------------------------------------
+
+def request(url, headers=None):
+    h = {"User-Agent": "llm-stack-model"}
+    if TOKEN:
+        h["Authorization"] = f"Bearer {TOKEN}"
+    h.update(headers or {})
+    return urllib.request.urlopen(urllib.request.Request(url, headers=h), timeout=60)
+
+
+def http_error(e, what):
+    if e.code in (401, 403):
+        die(f"{what}: access denied (HTTP {e.code}). Gated repo? Accept its terms on the website and set HF_TOKEN.")
+    if e.code == 404:
+        die(f"{what}: not found. Check the name (owner/repo), or find it with: llm-stack-model search WORDS")
+    raise e
+
+
+def list_repo(repo, rev="main"):
+    url = f"{ENDPOINT}/api/models/{repo}/tree/{urllib.parse.quote(rev, safe='')}?recursive=true&expand=false"
+    files = []
+    while url:
+        try:
+            with request(url) as r:
+                page, link = json.load(r), r.headers.get("Link", "")
+        except urllib.error.HTTPError as e:
+            http_error(e, repo)
+        for f in page:
+            if f.get("type") == "file":
+                lfs = f.get("lfs") or {}
+                files.append({"path": f["path"], "size": lfs.get("size", f.get("size", 0)), "sha256": lfs.get("oid")})
+        m = re.search(r'<([^>]+)>;\s*rel="next"', link)
+        url = m.group(1) if m else None
+    return files
+
+
+def file_url(repo, path, rev="main"):
+    return f"{ENDPOINT}/{repo}/resolve/{urllib.parse.quote(rev, safe='')}/{urllib.parse.quote(path)}"
+
+
+def sha256_of(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for block in iter(lambda: f.read(CHUNK), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+def fetch(repo, f, dest):
+    final = os.path.join(dest, f["path"])
+    part = final + ".part"
+    os.makedirs(os.path.dirname(final), exist_ok=True)
+    if os.path.exists(final) and os.path.getsize(final) == f["size"]:
+        say(f"have  {f['path']}")
+        return
+    start = os.path.getsize(part) if os.path.exists(part) else 0
+    if start > f["size"]:
+        os.remove(part)
+        start = 0
+    if start < f["size"]:
+        with request(file_url(repo, f["path"]), {"Range": f"bytes={start}-"} if start else {}) as r:
+            if start and r.status != 206:
+                start = 0
+            done, t0, shown = start, time.time(), time.time()
+            with open(part, "ab" if start else "wb") as out:
+                while True:
+                    block = r.read(CHUNK)
+                    if not block:
+                        break
+                    out.write(block)
+                    done += len(block)
+                    if time.time() - shown >= 15:
+                        rate = (done - start) / max(time.time() - t0, 1e-6)
+                        say(f"  {f['path']}: {human(done)} / {human(f['size'])} ({human(rate)}/s)")
+                        shown = time.time()
+    if os.path.getsize(part) != f["size"]:
+        die(f"{f['path']}: got {os.path.getsize(part)} bytes, expected {f['size']}. Run the same command again to resume.")
+    if f["sha256"]:
+        say(f"check {f['path']} (SHA-256)")
+        if sha256_of(part) != f["sha256"]:
+            os.remove(part)
+            die(f"{f['path']}: SHA-256 mismatch; the partial file was removed. Run the same command again.")
+    os.chmod(part, 0o644)
+    os.replace(part, final)
+    say(f"done  {f['path']}")
+
+
+# ---- GGUF header, read remotely -----------------------------------------------------------------------------------------
+
+class RemoteReader:
+    """Reads a file from the start with HTTP range requests, fetching more only as the parser needs it."""
+
+    def __init__(self, url):
+        self.url, self.buf, self.pos, self.eof = url, b"", 0, False
+
+    def need(self, n):
+        while len(self.buf) < self.pos + n and not self.eof:
+            want = max(4 << 20, len(self.buf))  # 4 MB, then doubling
+            if len(self.buf) + want > 256 << 20:
+                raise ValueError("GGUF header larger than 256 MB")
+            with request(self.url, {"Range": f"bytes={len(self.buf)}-{len(self.buf) + want - 1}"}) as r:
+                data = r.read()
+            self.eof = len(data) < want
+            self.buf += data
+        if len(self.buf) < self.pos + n:
+            raise ValueError("file ended inside the GGUF header")
+
+    def read(self, n):
+        self.need(n)
+        b = self.buf[self.pos:self.pos + n]
+        self.pos += n
+        return b
+
+    def unpack(self, fmt):
+        return struct.unpack("<" + fmt, self.read(struct.calcsize("<" + fmt)))[0]
+
+
+SCALARS = {0: "B", 1: "b", 2: "H", 3: "h", 4: "I", 5: "i", 6: "f", 7: "?", 10: "Q", 11: "q", 12: "d"}
+
+
+def gguf_value(r, t):
+    if t in SCALARS:
+        return r.unpack(SCALARS[t])
+    if t == 8:
+        return r.read(r.unpack("Q")).decode("utf-8", "replace")
+    if t == 9:
+        et, n = r.unpack("I"), r.unpack("Q")
+        if et in SCALARS and n > 4096:   # big tables (vocabulary scores, ...): skip, keep only the length
+            r.read(n * struct.calcsize(SCALARS[et]))
+            return ["<%d items>" % n]
+        if et == 8 and n > 4096:
+            for _ in range(n):
+                r.read(r.unpack("Q"))
+            return ["<%d strings>" % n]
+        return [gguf_value(r, et) for _ in range(n)]
+    raise ValueError(f"unknown GGUF value type {t}")
+
+
+def read_gguf_header(repo, path, size):
+    """Metadata and tensor byte sizes of one GGUF file (for split models: the first shard)."""
+    r = RemoteReader(file_url(repo, path))
+    if r.read(4) != b"GGUF":
+        raise ValueError(f"{path} is not a GGUF file")
+    version = r.unpack("I")
+    if version < 2:
+        raise ValueError(f"GGUF version {version} is too old")
+    n_tensors, n_kv = r.unpack("Q"), r.unpack("Q")
+    meta = {}
+    for _ in range(n_kv):
+        key = r.read(r.unpack("Q")).decode("utf-8", "replace")
+        meta[key] = gguf_value(r, r.unpack("I"))
+    tensors = []
+    for _ in range(n_tensors):
+        name = r.read(r.unpack("Q")).decode("utf-8", "replace")
+        dims = [r.unpack("Q") for _ in range(r.unpack("I"))]
+        r.unpack("I")                               # type
+        tensors.append([name, r.unpack("Q"), 0])    # name, offset, size
+    align = int(meta.get("general.alignment", 32))
+    data_start = (r.pos + align - 1) // align * align
+    tensors.sort(key=lambda t: t[1])
+    for i, t in enumerate(tensors):
+        nxt = tensors[i + 1][1] if i + 1 < len(tensors) else size - data_start
+        t[2] = max(nxt - t[1], 0)
+    return meta, tensors
+
+
+def describe(meta, tensors):
+    """The facts the estimates need, from GGUF metadata."""
+    arch = meta.get("general.architecture", "?")
+    g = lambda k, d=None: meta.get(f"{arch}.{k}", d)
+    layers = int(g("block_count", 0) or 0)
+    experts, used = int(g("expert_count", 0) or 0), int(g("expert_used_count", 0) or 0)
+    heads = g("attention.head_count", 0)
+    kvh = g("attention.head_count_kv", heads)
+    emb = int(g("embedding_length", 0) or 0)
+    h0 = max(heads) if isinstance(heads, list) else int(heads or 0)
+    head_dim = int(g("attention.key_length", 0) or (emb // h0 if h0 else 0))
+    v_dim = int(g("attention.value_length", 0) or head_dim)
+    if isinstance(kvh, list):
+        kv_heads_total = sum(int(x) for x in kvh if isinstance(x, (int, float)))
+    else:
+        kv_heads_total = layers * int(kvh or 0)
+    window = int(g("attention.sliding_window", 0) or 0)
+    pattern = g("attention.sliding_window_pattern")
+    if isinstance(pattern, list) and pattern and all(isinstance(x, bool) for x in pattern):
+        global_share = max(pattern.count(False), 1) / len(pattern)
+    elif isinstance(pattern, int) and pattern > 0:
+        global_share = 1 / pattern
+    else:
+        global_share = 1 / 6 if window else 1.0   # Gemma-style: one layer in six sees the whole context
+    exp_bytes = sum(t[2] for t in tensors if "_exps" in t[0])
+    all_bytes = sum(t[2] for t in tensors) or 1
+    return {
+        "arch": arch,
+        "name": meta.get("general.name") or meta.get("general.basename") or "",
+        "params": meta.get("general.size_label", ""),
+        "layers": layers,
+        "experts": experts,
+        "used": used,
+        "moe": experts > 1 and exp_bytes > 0,
+        "ctx_train": int(g("context_length", 0) or 0),
+        "kv_per_token": kv_heads_total * (head_dim + v_dim) * 2,  # f16 K and V, if every layer saw the whole context
+        "window": window,
+        "global_share": global_share,
+        "expert_fraction": exp_bytes / all_bytes,
+    }
+
+
+# ---- the machine --------------------------------------------------------------------------------------------------------
+
+def machine():
+    gpu, vram = "no NVIDIA GPU found", 0
+    try:
+        out = subprocess.run(["nvidia-smi", "--query-gpu=name,memory.total", "--format=csv,noheader,nounits"],
+                             capture_output=True, text=True, timeout=20).stdout.strip().splitlines()
+        if out:
+            name, total = [x.strip() for x in out[0].split(",")[:2]]
+            gpu, vram = name, int(float(total)) << 20
+    except (OSError, subprocess.SubprocessError, ValueError):
+        pass
+    if os.environ.get("LLM_VRAM_MIB", "").isdigit():
+        vram = int(os.environ["LLM_VRAM_MIB"]) << 20
+        gpu += " (LLM_VRAM_MIB)"
+    ram = 0
+    try:
+        with open("/proc/meminfo") as f:
+            ram = int(re.search(r"MemTotal:\s+(\d+)", f.read()).group(1)) * 1024
+        with open("/sys/fs/cgroup/memory.max") as f:
+            lim = f.read().strip()
+            if lim.isdigit():
+                ram = min(ram, int(lim))
+    except (OSError, AttributeError):
+        pass
+    budget = max(ram - RAM_HEADROOM, 0)
+    if os.environ.get("LLM_RAM_MIB", "").isdigit():
+        budget = int(os.environ["LLM_RAM_MIB"]) << 20
+    return {"gpu": gpu, "vram": vram, "ram": ram, "ram_budget": budget}
+
+
+# ---- repository analysis ------------------------------------------------------------------------------------------------
+
+def quant_of(path):
+    parts = path.split("/")
+    if len(parts) > 1 and QUANT_RE.fullmatch(parts[-2]):
+        return parts[-2].upper()
+    stem = re.sub(r"-\d{5}-of-\d{5}$", "", parts[-1][:-5])
+    found = QUANT_RE.findall(stem)
+    return found[-1].upper() if found else stem
+
+
+def analyse(repo):
+    files = list_repo(repo)
+    ggufs = [f for f in files if f["path"].lower().endswith(".gguf")]
+    if not ggufs:
+        die(f"{repo} has no .gguf files. llm-stack runs GGUF models; look for a GGUF version with: llm-stack-model search NAME gguf")
+    mtp = [f for f in ggufs if "mtp" in f["path"].lower()]
+    mmproj = [f for f in ggufs if "mmproj" in f["path"].lower()]
+    quants = {}
+    for f in ggufs:
+        if f in mtp or f in mmproj:
+            continue
+        quants.setdefault(quant_of(f["path"]), []).append(f)
+    for q, fs in quants.items():
+        fs.sort(key=lambda f: f["path"])
+    return files, quants, mtp, mmproj
+
+
+def first_file(fs):
+    shard1 = [f for f in fs if re.search(r"-0*1-of-\d+\.gguf$", f["path"])]
+    return (shard1 or fs)[0]
+
+
+def estimate(info, size, mach, ctx, mtp_size):
+    """VRAM and RAM this quant needs here, and whether it fits."""
+    if info["window"]:
+        kv = int(info["kv_per_token"] * (info["global_share"] * ctx + (1 - info["global_share"]) * min(info["window"], ctx)))
+    else:
+        kv = info["kv_per_token"] * ctx
+    fixed = OVERHEAD + mtp_size
+    if info["moe"]:
+        experts = int(size * info["expert_fraction"])
+        vram = size - experts + kv + fixed          # experts in RAM; leftover VRAM becomes the expert cache
+        ram = experts
+        if vram > mach["vram"]:
+            return vram, ram, "no", "even without the experts it does not fit the GPU"
+        if ram > mach["ram_budget"]:
+            return vram, ram, "no", "experts do not fit in RAM"
+        return vram, ram, "yes", "experts in RAM, cache on GPU"
+    vram = size + kv + fixed
+    if vram <= mach["vram"]:
+        return vram, 0, "yes", "all on the GPU"
+    spill = vram - mach["vram"]
+    if size + fixed <= mach["vram"] and kv > spill:
+        return mach["vram"], spill, "slow", f"the KV cache spills at this context: try --ctx {max(ctx // 4, 4096)}"
+    if spill > mach["ram_budget"]:
+        return vram, spill, "no", "too big for GPU + RAM"
+    return mach["vram"], spill, "slow", f"{gib(spill)} spills to RAM: much slower"
+
+
+def pick_mtp(mtp):
+    if not mtp:
+        return None
+    q8 = [f for f in mtp if "q8_0" in f["path"].lower()]
+    return (q8 or sorted(mtp, key=lambda f: f["size"]))[0]
+
+
+def strata_family(repo, info):
+    text = (repo + " " + info.get("name", "")).lower().replace("_", "-").replace(" ", "-")
+    for key, label in STRATA_FAMILIES.items():
+        if key in text:
+            return label
+    return None
+
+
+def recommend(rows):
+    fit = [r for r in rows if r["fits"] == "yes"]
+    for p in PREFERRED:
+        for r in fit:
+            if r["quant"] == p:
+                return r["quant"]
+    if fit:
+        return max(fit, key=lambda r: r["size"])["quant"]
+    slow = [r for r in rows if r["fits"] == "slow"]
+    return min(slow, key=lambda r: r["size"])["quant"] if slow else None
+
+
+def study(repo, ctx_opt=None):
+    """Everything inspect shows and add needs."""
+    files, quants, mtp, mmproj = analyse(repo)
+    mach = machine()
+    probe_q = next((q for q in PREFERRED if q in quants), None) or min(quants, key=lambda q: sum(f["size"] for f in quants[q]))
+    probe = first_file(quants[probe_q])
+    try:
+        meta, tensors = read_gguf_header(repo, probe["path"], probe["size"])
+        info = describe(meta, tensors)
+    except (ValueError, struct.error, urllib.error.URLError) as e:
+        say(f"could not read the model header ({e}); estimates assume a dense model with a small KV cache")
+        info = {"arch": "?", "name": "", "params": "", "layers": 0, "experts": 0, "used": 0, "moe": False,
+                "ctx_train": 0, "kv_per_token": 0, "window": 0, "global_share": 1.0, "expert_fraction": 0}
+    ctx = ctx_opt or DEFAULT_CTX
+    if info["ctx_train"]:
+        ctx = min(ctx, info["ctx_train"])
+    m = pick_mtp(mtp)
+    rows = []
+    for q, fs in sorted(quants.items(), key=lambda kv: sum(f["size"] for f in kv[1])):
+        size = sum(f["size"] for f in fs)
+        vram, ram, fits, note = estimate(info, size, mach, ctx, m["size"] if m else 0)
+        rows.append({"quant": q, "files": fs, "size": size, "vram": vram, "ram": ram, "fits": fits, "note": note})
+    return {"repo": repo, "info": info, "mach": mach, "ctx": ctx, "rows": rows, "mtp": m, "mmproj": mmproj,
+            "strata": strata_family(repo, info), "recommended": recommend(rows)}
+
+
+def show(s):
+    i, m = s["info"], s["mach"]
+    if i["moe"]:
+        kind = f"MoE: {i['experts']} experts, {i['used']} used per token (~{i['expert_fraction'] * 100:.0f}% of the weights are experts)"
+    else:
+        kind = "dense: every weight is read for every token"
+    print()
+    print(f"  {s['repo']}")
+    print(f"  {i['name'] or i['arch']}  {i['params']}  ({i['arch']}, {i['layers']} layers)")
+    print(f"  {kind}")
+    if i["ctx_train"]:
+        print(f"  trained context {i['ctx_train']:,} tokens; estimates below use {s['ctx']:,}"
+              + (f" (sliding-window attention: {i['window']:,}-token window, ~{i['global_share']:.0%} of layers see everything)"
+                 if i["window"] else ""))
+    extras = []
+    if s["mtp"]:
+        extras.append(f"MTP draft layer ({human(s['mtp']['size'])}): faster answers, used automatically")
+    if s["mmproj"]:
+        extras.append(f"vision projector ({human(min(f['size'] for f in s['mmproj']))}): images, with add --vision")
+    for e in extras or ["no MTP draft layer or vision projector"]:
+        print(f"  + {e}")
+    print(f"  Strata: {'can run it (' + s['strata'] + ' family): add --strata' if s['strata'] else 'cannot (not one of its model families); llama.cpp only'}")
+    print()
+    print(f"  This machine: {m['gpu']}, {gib(m['vram'])} VRAM; {gib(m['ram'])} RAM, {gib(m['ram_budget'])} usable for models")
+    print()
+    print(f"  {'quant':<16}{'download':>10}{'VRAM':>10}{'RAM':>10}  fits")
+    for r in s["rows"]:
+        mark = "  <- recommended" if r["quant"] == s["recommended"] else ""
+        print(f"  {r['quant']:<16}{gib(r['size']):>10}{gib(r['vram']):>10}{gib(r['ram']):>10}  {r['fits']:<5} {r['note']}{mark}")
+    print()
+    print("  Estimates: weights + KV cache at the context above + ~1.5 GB working memory. Bigger quants are more exact and")
+    print("  slower; for MoE models a smaller quant also leaves more VRAM for the expert cache, which can be faster.")
+    print()
+
+
+# ---- llama-swap config --------------------------------------------------------------------------------------------------
+
+def read_config():
+    try:
+        with open(CONFIG) as f:
+            return f.read()
+    except FileNotFoundError:
+        die(f"{CONFIG} does not exist yet. Start the container once so it writes the default config.")
+
+
+def managed_names(text):
+    return re.findall(r"^  # >>> llm-stack-model ([a-z0-9._-]+)", text, re.M)
+
+
+def strip_block(text, name):
+    lines = text.split("\n")
+    b, e = BEGIN.format(name=name), END.format(name=name)
+    i = next((k for k, l in enumerate(lines) if l.rstrip() == b or l.startswith(b + " ")), None)
+    if i is None:
+        return text
+    j = next((k for k in range(i, len(lines)) if lines[k].rstrip() == e), None)
+    if j is None:
+        die(f"{CONFIG}: the end marker of {name}'s entry is missing; fix the file by hand")
+    del lines[i:j + 1]
+    while i < len(lines) and i > 0 and lines[i - 1].strip() == "" and lines[i].strip() == "":
+        del lines[i]
+    return "\n".join(lines)
+
+
+def write_config(text):
+    """Validate with llama-swap, then rewrite the file in place (llama-swap watches it and reloads)."""
+    fd, tmp = tempfile.mkstemp(prefix=".llama-swap.", suffix=".yaml", dir=os.path.dirname(CONFIG))
+    with os.fdopen(fd, "w") as f:
+        f.write(text)
+    try:
+        env = dict(os.environ)
+        for k, v in (("LLM_API_KEY", "x"), ("LLM_THREADS", "4"), ("LLM_MOE_CACHE_MIB", "1024")):
+            env.setdefault(k, v)
+        r = subprocess.run(["llama-swap", "--config", tmp, "--validate"], env=env, capture_output=True, text=True)
+        if r.returncode != 0:
+            die("the changed config does not validate; nothing was changed:\n" + (r.stdout + r.stderr).strip())
+    finally:
+        os.remove(tmp)
+    with open(CONFIG, "r+") as f:
+        f.seek(0)
+        f.write(text)
+        f.truncate()
+
+
+def llamacpp_entry(name, d, model, mtp, mmproj, moe, ctx, label):
+    cmd = ["/opt/llama/llama-server", "--host 127.0.0.1 --port ${PORT}", f"-m {d}/{model}"]
+    if mtp:
+        cmd += [f"-md {d}/{mtp} -ngld 99", "--spec-type draft-mtp --spec-draft-n-max 2"]
+    if mmproj:
+        cmd += [f"--mmproj {d}/{mmproj}"]
+    if moe:
+        cmd += ["-ngl 999 --cpu-moe --load-mode none --lazy-mode off",
+                "--moe-cache-mib ${env.LLM_MOE_CACHE_MIB} --moe-cache-cpu-share 0.5"]
+    else:
+        cmd += ["--load-mode none"]   # llama.cpp fits the layers to the GPU by itself
+    cmd += [f"-ub 2048 -b 2048 -c {ctx}", "-fa on --jinja -np 1 -t ${env.LLM_THREADS} -tb ${env.LLM_THREADS}"]
+    out = [f"  {name}:", f'    name: "{label}"', "    env:", '      - "LD_LIBRARY_PATH=/opt/llama:/opt/llama/cuda"', "    cmd: |"]
+    out += [f"      {c}" for c in cmd]
+    out += ["    checkEndpoint: /health", "    unloadTimeout: 30"]
+    return out
+
+
+def strata_entry(name, label):
+    return [f"  {name}-strata:", f'    name: "{label} (Strata)"',
+            f"    cmd: strata serve --profile launch-{name} --host 127.0.0.1 --port ${{PORT}}",
+            "    checkEndpoint: /health", "    unloadTimeout: 30"]
+
+
+def put_block(name, body):
+    text = strip_block(read_config(), name)
+    tops = [m.group(1) for m in re.finditer(r"^([A-Za-z_][\w-]*):", text, re.M)]
+    if not tops or tops[-1] != "models":
+        die(f"'models:' must be the last section of {CONFIG} for add to append to it. Move it to the end, or use --no-config.")
+    for line in body:
+        m = re.match(r"^  ([\w.-]+):\s*$", line)
+        if m and re.search(rf"^  {re.escape(m.group(1))}:", text, re.M):
+            die(f"{CONFIG} already has an entry called {m.group(1)} that add did not make. Use --name to pick another name.")
+    block = [BEGIN.format(name=name) + f"  (made by llm-stack-model add; delete with: llm-stack-model remove {name})"]
+    block += body + [END.format(name=name)]
+    write_config(text.rstrip("\n") + "\n\n" + "\n".join(block) + "\n")
+
+
+# ---- Strata -------------------------------------------------------------------------------------------------------------
+
+def unload_all():
+    """Ask llama-swap to stop whatever model it runs, so the GPU is free for Strata's preparation."""
+    port = os.environ.get("LLM_STACK_PORT", "8080")
+    try:
+        req = urllib.request.Request(f"http://127.0.0.1:{port}/unload",
+                                     headers={"Authorization": f"Bearer {os.environ.get('LLM_API_KEY', '')}"})
+        urllib.request.urlopen(req, timeout=60).read()
+        say("asked llama-swap to unload the running model")
+    except (OSError, urllib.error.URLError):
+        say("could not reach llama-swap to unload models; if one is loaded, Strata may run out of graphics memory")
+
+
+def strata_prepare(name, d, ctx):
+    say("preparing Strata (several minutes: it checks the model files and may download its engine and drafter once)")
+    unload_all()
+    base = ["strata", "launch", "--no-tui", "--yes", "--access", "local", "--port", "18080", "--data-dir", STRATA_DATA]
+    r = subprocess.run(base + ["--model-path", d, "--custom-label", name, "--parallel", "1", "--vision", "off",
+                               "--context", str(ctx), "--save-preset", name])
+    subprocess.run(["strata", "launch", "--stop", "--preset", name], capture_output=True)
+    if r.returncode != 0:
+        return False
+    check = subprocess.run(["strata", "serve", "--profile", f"launch-{name}", "--plan", "--quiet"], capture_output=True, text=True)
+    if check.returncode != 0:
+        say("Strata saved the preset, but `strata serve` cannot plan it:\n" + (check.stdout + check.stderr).strip())
+        return False
+    return True
+
+
+# ---- commands -----------------------------------------------------------------------------------------------------------
+
+def default_name(repo):
+    n = repo.split("/")[-1].lower()
+    n = re.sub(r"[-_.]?gguf$", "", n)
+    n = re.sub(r"-(it|instruct|chat)$", "", n)
+    return re.sub(r"[^a-z0-9._-]+", "-", n).strip("-.")
+
+
+def cmd_search(argv):
+    words = " ".join(a for a in argv if not a.startswith("-"))
+    if not words:
+        die("usage: llm-stack-model search WORDS", 2)
+    q = urllib.parse.urlencode({"search": words, "filter": "gguf", "sort": "downloads", "direction": "-1", "limit": "25"})
+    try:
+        with request(f"{ENDPOINT}/api/models?{q}") as r:
+            hits = json.load(r)
+    except urllib.error.HTTPError as e:
+        http_error(e, "search")
+    if not hits:
+        say(f"no GGUF repositories match '{words}'. Try fewer words, or the model family only (e.g. gemma 4).")
+        return
+    print(f"\n  {'repository':<60}{'downloads':>12}{'likes':>8}  updated")
+    for h in hits:
+        when = (h.get("lastModified") or h.get("createdAt") or "")[:10]
+        print(f"  {h.get('id', '?'):<60}{h.get('downloads', 0):>12,}{h.get('likes', 0):>8}  {when}")
+    print("\n  Next: llm-stack-model inspect <repository>\n")
+
+
+def parse_opts(argv, spec):
+    """spec: {"--flag": default} where a bool default means a switch and anything else takes a value."""
+    opts, args, it = dict(spec), [], iter(argv)
+    for a in it:
+        if a in ("-y", "--yes") and "--yes" in spec:
+            opts["--yes"] = True
+        elif a in spec:
+            if isinstance(spec[a], bool):
+                opts[a] = True
+            else:
+                v = next(it, None)
+                if v is None:
+                    die(f"{a} needs a value")
+                opts[a] = int(v) if isinstance(spec[a], int) and v.isdigit() else v
+        elif a.startswith("-"):
+            die(f"unknown option {a}")
+        else:
+            args.append(a)
+    return opts, args
+
+
+def cmd_inspect(argv):
+    opts, args = parse_opts(argv, {"--ctx": 0})
+    if len(args) != 1:
+        die("usage: llm-stack-model inspect REPO [--ctx N]", 2)
+    s = study(args[0], opts["--ctx"] or None)
+    show(s)
+    if s["recommended"]:
+        print(f"  Add it:  llm-stack-model add {args[0]}" + (f"   (recommended {s['recommended']})" if s["recommended"] else ""))
+        print(f"  Another quant:  llm-stack-model add {args[0]} --quant <quant>\n")
+    else:
+        print("  Nothing in this repository fits this machine.\n")
+
+
+def cmd_add(argv):
+    opts, args = parse_opts(argv, {"--quant": "", "--name": "", "--ctx": 0, "--vision": False, "--strata": False,
+                                   "--no-config": False, "--yes": False})
+    if len(args) != 1:
+        if len(args) > 1:
+            die("add now takes one repository; choose files with --quant (see: llm-stack-model inspect REPO)", 2)
+        die("usage: llm-stack-model add REPO [--quant Q] [--name NAME] [--ctx N] [--vision] [--strata] [-y]", 2)
+    repo = args[0]
+    name = opts["--name"] or default_name(repo)
+    if not NAME_RE.match(name):
+        die(f"'{name}' is not a usable name: lower case letters, digits, '.', '_' or '-'. Pass --name.")
+    s = study(repo, opts["--ctx"] or None)
+    q = (opts["--quant"] or s["recommended"] or "").upper()
+    row = next((r for r in s["rows"] if r["quant"] == q), None)
+    if not row:
+        show(s)
+        die(f"no quant {q or '(none fits this machine)'} here; pick one from the table with --quant")
+    if opts["--strata"] and not s["strata"]:
+        die("Strata cannot run this model (it only runs its own model families); add it without --strata")
+
+    files = list(row["files"]) + ([s["mtp"]] if s["mtp"] else [])
+    mm = None
+    if opts["--vision"]:
+        if not s["mmproj"]:
+            die("this repository has no vision projector (mmproj); add it without --vision")
+        mm = next((f for f in s["mmproj"] if "f16" in f["path"].lower()), None) or min(s["mmproj"], key=lambda f: f["size"])
+        files.append(mm)
+    dest = os.path.join(MODELS, name)
+    need = sum(f["size"] for f in files if not (os.path.exists(os.path.join(dest, f["path"]))
+                                                and os.path.getsize(os.path.join(dest, f["path"])) == f["size"]))
+
+    show(s)
+    say(f"plan: {q} ({gib(row['size'])}) -> {dest}, entry '{name}'" + (f" and '{name}-strata'" if opts["--strata"] else ""))
+    say(f"      fits: {row['fits']} ({row['note']}); context {s['ctx']:,}; " + ("MTP on" if s["mtp"] else "no MTP")
+        + ("; vision on" if mm else ""))
+    for f in files:
+        say(f"      {human(f['size']):>10}  {f['path']}")
+    say(f"      to download: {human(need)}")
+    if row["fits"] != "yes":
+        say(f"      WARNING: {row['note']}")
+    if not opts["--yes"]:
+        if not sys.stdin.isatty():
+            die("add -y to go ahead (docker exec without -it cannot ask), or run with docker exec -it")
+        if input("Go ahead? [y/N] ").strip().lower() not in ("y", "yes"):
+            say("nothing changed")
+            return
+
+    try:
+        os.makedirs(dest, exist_ok=True)
+        probe = os.path.join(dest, ".write-test")
+        open(probe, "w").close()
+        os.remove(probe)
+    except OSError as e:
+        die(f"cannot write to {dest} ({e.strerror}). The template's Models path needs Access Mode Read/Write, and the folder"
+            f" must be writable by the container's user (uid {os.getuid()}): on the host, chown -R {os.getuid()} <models folder>.")
+    if need > shutil.disk_usage(dest).free:
+        die(f"needs {human(need)} but only {human(shutil.disk_usage(dest).free)} is free on {dest}")
+    for f in files:
+        fetch(repo, f, dest)
+    if opts["--no-config"]:
+        say(f"downloaded to {dest}; no config entry made (--no-config)")
+        return
+
+    label = s["info"]["name"] or name
+    model = first_file(row["files"])["path"]
+    body = llamacpp_entry(name, dest, model, s["mtp"]["path"] if s["mtp"] else None, mm["path"] if mm else None,
+                          s["info"]["moe"], s["ctx"], f"{label} {q} (llama.cpp{' + MTP' if s['mtp'] else ''})")
+    strata_ok = False
+    if opts["--strata"]:
+        folder = os.path.dirname(os.path.join(dest, model))
+        strata_ok = strata_prepare(name, folder, s["ctx"])
+        if strata_ok:
+            body += [""] + strata_entry(name, label)
+        else:
+            say("Strata preparation failed (see above); adding the llama.cpp entry only")
+    put_block(name, body)
+    say(f"added '{name}'" + (f" and '{name}-strata'" if strata_ok else "") + f" to {CONFIG}; llama-swap reloads it now.")
+    say(f'use it with "model": "{name}"' + (f' or "{name}-strata"' if strata_ok else "")
+        + f". Remove it with: llm-stack-model remove {name} -y")
+
+
+def dir_size(path):
+    total = 0
+    for root, _, names in os.walk(path):
+        for n in names:
+            try:
+                total += os.lstat(os.path.join(root, n)).st_size
+            except OSError:
+                pass
+    return total
+
+
+def users_of(text, name):
+    """Entries whose command uses /models/NAME (directly, or through a macro holding that path)."""
+    macros = {m.group(1) for m in re.finditer(r"^  ([\w-]+):\s*" + re.escape(f"{MODELS}/{name}") + r"/?\s*$", text, re.M)}
+    found, current, in_models = [], None, False
+    for line in text.split("\n"):
+        if re.match(r"^[A-Za-z_]", line):
+            in_models = line.startswith("models:")
+            continue
+        m = re.match(r"^  ([\w.-]+):\s*$", line)
+        if in_models and m:
+            current = m.group(1)
+            continue
+        if in_models and current and (f"{MODELS}/{name}/" in line or f"{MODELS}/{name} " in line
+                                      or any("${" + mac + "}" in line for mac in macros)):
+            if current not in found:
+                found.append(current)
+    return found
+
+
+def strata_uses(name, exclude_preset=None):
+    """True if a Strata preset or prepared file (other than NAME's own preset) points at /models/NAME."""
+    needle = f"{MODELS}/{name}".encode()
+    for root, _, names in os.walk(STRATA_DATA):
+        for n in names:
+            p = os.path.join(root, n)
+            try:
+                if os.path.getsize(p) < (1 << 20):
+                    with open(p, "rb") as f:
+                        data = f.read()
+                    if needle in data and not (exclude_preset and exclude_preset.encode() in data):
+                        return True
+            except OSError:
+                pass
+    return False
+
+
+def cmd_list(argv):
+    text = read_config() if os.path.exists(CONFIG) else ""
+    managed = set(managed_names(text))
+    try:
+        names = sorted(n for n in os.listdir(MODELS) if os.path.isdir(os.path.join(MODELS, n)))
+    except FileNotFoundError:
+        die(f"{MODELS} does not exist")
+    print()
+    total = 0
+    for n in names:
+        size = dir_size(os.path.join(MODELS, n))
+        total += size
+        users = users_of(text, n) + (["Strata (strata-setup)"] if n not in managed and strata_uses(n) else [])
+        tag = " (added by llm-stack-model)" if n in managed else ""
+        print(f"  {human(size):>10}  {n}{tag}  ->  {', '.join(users) if users else 'not used by any entry'}")
+    if not names:
+        print(f"  no models in {MODELS}")
+    print(f"  {human(total):>10}  total; {human(shutil.disk_usage(MODELS).free)} free\n")
+
+
+def cmd_remove(argv):
+    opts, args = parse_opts(argv, {"--yes": False, "--force": False})
+    if len(args) != 1:
+        die("usage: llm-stack-model remove NAME [-y] [--force]", 2)
+    name = args[0]
+    if not NAME_RE.match(name):
+        die(f"not a model name: {name}")
+    path = os.path.join(MODELS, name)
+    text = read_config()
+    managed = name in managed_names(text)
+    others = users_of(strip_block(text, name), name)
+    if not managed and strata_uses(name):
+        others.append("Strata's saved setup (strata-setup)")
+    if others and not opts["--force"]:
+        die(f"{path} is still used by: {', '.join(others)}. Remove those first (entries in {CONFIG}), or pass --force.")
+    exists = os.path.isdir(path)
+    if not exists and not managed:
+        die(f"nothing to remove: no folder {path} and no entry made by add")
+    size = dir_size(path) if exists else 0
+    what = ([f"the folder {path} ({human(size)})"] if exists else []) + ([f"its entries in {CONFIG}"] if managed else [])
+    if not opts["--yes"]:
+        if not sys.stdin.isatty():
+            die("add -y to confirm (docker exec without -it cannot ask). This deletes " + " and ".join(what))
+        if input(f"Delete {' and '.join(what)}? [y/N] ").strip().lower() not in ("y", "yes"):
+            say("nothing deleted")
+            return
+    if managed:
+        had_strata = f"  {name}-strata:" in text
+        write_config(strip_block(text, name).rstrip("\n") + "\n")
+        say(f"removed the entries for '{name}'; llama-swap reloads the config now")
+        if had_strata:
+            subprocess.run(["strata", "launch", "--delete-preset", name], capture_output=True)
+            say(f"deleted the Strata preset '{name}'")
+    if exists:
+        shutil.rmtree(path)
+        say(f"deleted {path} ({human(size)} freed)")
+
+
+def main(argv):
+    if not argv or argv[0] in ("-h", "--help", "help"):
+        print(__doc__.strip())
+        return
+    cmd, rest = argv[0], argv[1:]
+    if "-h" in rest or "--help" in rest:
+        print(__doc__.strip())
+        return
+    {"search": cmd_search, "inspect": cmd_inspect, "add": cmd_add, "list": cmd_list, "ls": cmd_list,
+     "remove": cmd_remove, "rm": cmd_remove}.get(
+        cmd, lambda _: die(f"unknown command {cmd}; use search, inspect, add, list or remove", 2))(rest)
+
+
+if __name__ == "__main__":
+    try:
+        main(sys.argv[1:])
+    except KeyboardInterrupt:
+        die("interrupted; run the same command again to resume")
+    except urllib.error.URLError as e:
+        die(f"network error: {e}. Run the same command again to resume.")

@@ -17,7 +17,7 @@ IMAGE TAG (Repository field): :cuda12 for Pascal / GTX 10 / Quadro P-series up t
 &#xD;
 Defaults are safe on any machine: no CPU pinning, threads and expert cache detected at start. The README lists tuned values per machine.&#xD;
 &#xD;
-Models live in one folder per model under the Models path (see the README). Strata needs a one-time setup: docker exec -it llm-stack strata-setup</Overview>
+Find, add and remove models with: docker exec -it llm-stack llm-stack-model search | inspect | add | list | remove (see the README). Strata needs a one-time setup: docker exec -it llm-stack strata-setup</Overview>
   <Category>AI: Tools: Status:Beta</Category>
   <WebUI>http://[IP]:[PORT:8080]/ui</WebUI>
   <TemplateURL>https://raw.githubusercontent.com/bstottle/unraid-templates/main/llm-stack/llm-stack.xml</TemplateURL>
@@ -35,6 +35,8 @@ Models live in one folder per model under the Models path (see the README). Stra
   <Config Name="API key" Target="LLM_API_KEY" Default="" Mode="" Description="Required. Clients send it as 'Authorization: Bearer KEY'. Make one with: openssl rand -hex 24" Type="Variable" Display="always" Required="true" Mask="true"/>
   <Config Name="llama.cpp threads" Target="LLM_THREADS" Default="auto" Mode="" Description="auto = the physical cores this container may use (follows CPU pinning). Or a number. Tuned: SuperTower (pinned to 14-27) 14; 4070 box (E5-2630 v4) 10." Type="Variable" Display="always" Required="false" Mask="false">auto</Config>
   <Config Name="llama.cpp expert cache (MiB)" Target="LLM_MOE_CACHE_MIB" Default="auto" Mode="" Description="GPU memory for the most-used experts. auto = GPU memory minus 8192 MiB (16 GB card: 8192, 12 GB: 4096). Raise it while nvidia-smi stays under ~15.5 GB used on 16 GB. Tested: P5000 8192." Type="Variable" Display="always" Required="false" Mask="false">auto</Config>
+  <Config Name="Model tool: VRAM (MiB)" Target="LLM_VRAM_MIB" Default="" Mode="" Description="Optional. Graphics memory llm-stack-model assumes when it checks which quants fit (default: the card's total). Set it lower if something else shares the GPU." Type="Variable" Display="advanced" Required="false" Mask="false"></Config>
+  <Config Name="Model tool: RAM (MiB)" Target="LLM_RAM_MIB" Default="" Mode="" Description="Optional. RAM llm-stack-model assumes models may use (default: the container's memory less 8 GB for Unraid and other containers)." Type="Variable" Display="advanced" Required="false" Mask="false"></Config>
   <Config Name="Allowed host names" Target="STRATA_ALLOWED_HOSTS" Default="SuperTower" Mode="" Description="Host names clients use to reach this server (comma-separated, e.g. SuperTower,supertower.your-tailnet.ts.net). Requests by IP address always work. Strata answers 403 to other names." Type="Variable" Display="always" Required="false" Mask="false">SuperTower</Config>
   <Config Name="NVIDIA_VISIBLE_DEVICES" Target="NVIDIA_VISIBLE_DEVICES" Default="all" Mode="" Description="GPU(s) for the container: all, or a GPU UUID from nvidia-smi -L." Type="Variable" Display="advanced" Required="true" Mask="false">all</Config>
   <Config Name="NVIDIA_DRIVER_CAPABILITIES" Target="NVIDIA_DRIVER_CAPABILITIES" Default="compute,utility" Mode="" Description="Leave as is." Type="Variable" Display="advanced" Required="true" Mask="false">compute,utility</Config>
