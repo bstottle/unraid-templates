@@ -45,7 +45,7 @@ On a 64 GB machine, a model start loads ~36 GB into RAM; leave room for Unraid a
 ```
 /mnt/cache/appdata/llm-stack/
 ├── models/qwen4-35b-a3b/
-│   ├── UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-0000{1,2}-of-00002.gguf   (mounted read-only at /models)
+│   ├── UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-0000{1,2}-of-00002.gguf   (mounted read/write at /models)
 │   └── MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf                                (llama.cpp's draft layer)
 ├── strata/    (/data: Strata's prepared files, its own MTP drafter, engines, presets, logs)
 └── config/    (/config: llama-swap.yaml)
@@ -56,17 +56,32 @@ model loads.
 
 ## First install
 
-1. **Models** (on the Unraid host): `bash migrate-models.sh`. It creates the folders, hard-links the model files out of the
-   old Hugging Face cache (instant, no extra space), offers a SHA-256 check, and offers to delete the old ggml-org Q4_K_M model.
-2. **Container:** add this repository once under Settings → Docker → Template Repositories
-   (`https://github.com/bstottle/unraid-templates`), then Docker tab → Add Container → pick **llm-stack** in the Template list.
-   Or copy the XML directly:
-   `wget -O /boot/config/plugins/dockerMan/templates-user/my-llm-stack.xml https://raw.githubusercontent.com/bstottle/unraid-templates/main/llm-stack/llm-stack.xml`.
-   Set the API key (`openssl rand -hex 24`), check the port (default 8089), Apply.
+1. **Container:** Unraid has had no "Template Repositories" setting since 6.10, so copy the template onto the flash drive
+   (Unraid terminal):
+
+   ```sh
+   wget -O /boot/config/plugins/dockerMan/templates-user/my-llm-stack.xml \
+     https://raw.githubusercontent.com/bstottle/unraid-templates/main/llm-stack/llm-stack.xml
+   ```
+
+   Then Docker tab → **Add Container** → Template list → under **User templates**, pick **llm-stack**.
+   Set the API key (`openssl rand -hex 24`), check the port (default 8089), Apply. It starts without any model: llama-swap
+   answers, and a model only loads when a request asks for it. Image updates show on the Docker tab as usual; to pick up a
+   changed template, run the same `wget` again and re-open the container's Edit page.
+2. **Qwen4 model files** (SuperTower, already downloaded by the earlier test containers), on the Unraid host:
+
+   ```sh
+   wget -O /tmp/migrate-models.sh https://raw.githubusercontent.com/bstottle/unraid-templates/main/llm-stack/migrate-models.sh
+   bash /tmp/migrate-models.sh
+   ```
+
+   It hard-links the files out of the old Hugging Face cache (instant, no extra space), offers a SHA-256 check, and offers to
+   delete the old ggml-org Q4_K_M model. On a new machine, put the files in the same layout (see above) instead.
 3. **Strata, once:** `docker exec -it llm-stack strata-setup`. This checks the model files once, builds Strata's MTP drafter
    (~0.9 GB download from Qwen's repo, once), installs the Qwen4 engine into `/data/components` and saves the preset `mtp`.
 4. **Open WebUI:** add an OpenAI connection `http://<server-ip>:8089/v1` with the same key. Both models appear in its list.
-5. **Old test folders:** when everything works, `docker rm -f qwen4-test strata-test` and `bash migrate-models.sh --cleanup`.
+5. **Old test containers and folders** (SuperTower), when everything works: `docker rm -f qwen4-test strata-test`, then
+   `bash /tmp/migrate-models.sh --cleanup` (re-run the `wget` above if the server was rebooted: `/tmp` is in RAM).
 
 ## Why starts are fast
 
