@@ -1,0 +1,100 @@
+name: llm-stack
+
+on:
+  push:
+    branches: [main]
+    paths: ["llm-stack/**", ".github/workflows/llm-stack.yml"]
+  pull_request:
+    paths: ["llm-stack/**", ".github/workflows/llm-stack.yml"]
+  workflow_dispatch:
+
+# Builds two images from one Dockerfile:
+#   bstottle42/llm-stack:cuda12   Pascal to Ada (GTX 10 / Quadro P up to RTX 40)
+#   bstottle42/llm-stack:cuda13   RTX 20 and newer; required for RTX 50 / RTX PRO Blackwell
+# plus a tag per variant naming all versions, e.g. cuda12-strata-0.2.28_llama-b13043_swap-v280 (for rolling back).
+#
+# Needs two repository secrets for pushing to Docker Hub: DOCKERHUB_USERNAME and DOCKERHUB_TOKEN (Read & Write).
+# Pull requests (including Renovate's) only build and test; nothing is pushed.
+env:
+  IMAGE: docker.io/bstottle42/llm-stack
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [cuda12, cuda13]
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Free disk space (the CUDA and Strata layers are large)
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL && df -h /
+
+      - name: Read pinned versions
+        id: v
+        run: |
+          V=$(echo "${{ matrix.variant }}" | tr a-z A-Z)
+          get() { sed -n "s/^ARG $1=//p" llm-stack/Dockerfile | head -1; }
+          strata=$(get "STRATA_TAG_${V}"); llama=$(get "LLAMA_CPP_TAG_${V}"); swap=$(get LLAMA_SWAP_VERSION)
+          strata=${strata%-${{ matrix.variant }}}
+          llama=${llama##*-}
+          tag="${{ matrix.variant }}-strata-${strata}_llama-${llama}_swap-${swap}"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "Versions: $tag"
+
+      - uses: docker/setup-buildx-action@v4
+
+      - name: Build
+        uses: docker/build-push-action@v7
+        with:
+          context: llm-stack
+          build-args: CUDA_VARIANT=${{ matrix.variant }}
+          load: true
+          tags: |
+            ${{ env.IMAGE }}:${{ matrix.variant }}
+            ${{ env.IMAGE }}:${{ steps.v.outputs.tag }}
+          cache-from: type=gha,scope=${{ matrix.variant }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.variant }}
+
+      # No GPU on GitHub's runners: check that everything starts and finds its libraries.
+      - name: Smoke test
+        run: |
+          set -eux
+          img=${{ env.IMAGE }}:${{ matrix.variant }}
+          docker run --rm "$img" cat /opt/llm-stack/versions
+          docker run --rm "$img" grep -qx "variant=${{ matrix.variant }}" /opt/llm-stack/versions
+          docker run --rm "$img" llama-swap --version
+          docker run --rm -e LLM_API_KEY=test -e LLM_THREADS=4 -e LLM_MOE_CACHE_MIB=1024 "$img" \
+            llama-swap --config /opt/llm-stack/llama-swap.default.yaml --validate
+          docker run --rm "$img" strata --version
+          docker run --rm -e LD_LIBRARY_PATH=/opt/llama:/opt/llama/cuda "$img" /opt/llama/llama-server --version
+          docker run --rm "$img" sh -n /usr/local/bin/llm-stack-entrypoint
+          docker run --rm "$img" sh -n /usr/local/bin/strata-setup
+          # llama-swap starts with the default config ("auto" settings, no GPU) and answers; no model is loaded
+          docker run -d --name "smoke-${{ matrix.variant }}" -e LLM_API_KEY=test -p 18080:8080 "$img"
+          for i in $(seq 1 30); do
+            curl -fs -H "Authorization: Bearer test" http://127.0.0.1:18080/v1/models && break
+            sleep 2
+          done
+          curl -fs -H "Authorization: Bearer test" http://127.0.0.1:18080/v1/models | grep -q qwen4-strata
+          code=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:18080/v1/models)
+          test "$code" = 401   # no key: refused
+          docker logs "smoke-${{ matrix.variant }}"
+          docker logs "smoke-${{ matrix.variant }}" 2>&1 | grep -q "threads, 1024 MiB expert cache"
+          docker rm -f "smoke-${{ matrix.variant }}"
+
+      - name: Log in to Docker Hub
+        if: github.event_name != 'pull_request'
+        uses: docker/login-action@v4
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Push
+        if: github.event_name != 'pull_request'
+        run: |
+          docker push ${{ env.IMAGE }}:${{ steps.v.outputs.tag }}
+          docker push ${{ env.IMAGE }}:${{ matrix.variant }}

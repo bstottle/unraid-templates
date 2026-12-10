@@ -1,0 +1,38 @@
+#!/bin/sh
+# One-time Strata setup inside the running llm-stack container:
+#   docker exec -it <container> strata-setup
+#
+# Prepares Qwen4-35B-A3B UD-Q4_K_XL from /models (read-only, nothing copied), builds Strata's MTP drafter (a one-time ~0.9 GB
+# download from Qwen's repo), installs the Qwen4 engine into /data/components and saves the launch preset "mtp".
+# llama-swap then starts it with `strata serve --profile launch-mtp`, which never re-checks files or downloads.
+#
+# Re-run it after changing the model files, or when `strata serve` reports a missing component after an update.
+# Settings can be overridden with environment variables, e.g. docker exec -e STRATA_CONTEXT=65536 -it <container> strata-setup
+set -eu
+
+MODEL_DIR="${STRATA_MODEL_DIR:-/models/qwen4-35b-a3b/UD-Q4_K_XL}"
+CONTEXT="${STRATA_CONTEXT:-32768}"
+KV="${STRATA_KV:-fp16}"
+SETUP_PORT="${STRATA_SETUP_PORT:-18080}"
+PRESET=mtp
+
+say() { printf '[strata-setup] %s\n' "$*"; }
+
+ls "$MODEL_DIR"/*-00001-of-00002.gguf >/dev/null 2>&1 \
+  || { say "No model shards in $MODEL_DIR. Run migrate-models.sh on the host first, or set STRATA_MODEL_DIR."; exit 1; }
+
+say "If llama-swap has a model loaded, unload it first (llama-swap UI -> Unload), so the GPU is free."
+say "Preparing Strata (first run: several minutes, mostly checking 36 GB of model files once)."
+
+strata launch --no-tui --yes --access local --port "$SETUP_PORT" --data-dir /data/Strata-data \
+  --family qwen4-35b-a3b --model ud-q4_k_xl --model-path "$MODEL_DIR" \
+  --parallel 1 --vision off --context "$CONTEXT" --kv "$KV" \
+  --drafting mtp --mtp on --set vram-reserve-mib=256 \
+  --save-preset "$PRESET"
+
+say "Setup done; stopping the test server so llama-swap can start Strata on demand."
+strata launch --stop --preset "$PRESET" || true
+
+say "Checking what llama-swap will run:"
+strata serve --profile "launch-$PRESET" --plan
+say "Done. Request the model 'qwen4-strata' (Open WebUI or the llama-swap UI) to start it."

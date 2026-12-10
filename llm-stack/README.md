@@ -1,0 +1,118 @@
+# llm-stack
+
+One Unraid container that serves local LLMs through **llama-swap**, with two engines inside it:
+
+| Model name | Engine | Measured on a Quadro P5000 (Qwen4-35B-A3B UD-Q4_K_XL, code prompt) |
+|---|---|---|
+| `qwen4-strata` (alias `qwen4`) | Strata + MTP drafter | ~66 tok/s writing, ~627 tok/s reading |
+| `qwen4-llamacpp` | llama.cpp + MTP (depth 2) + expert cache | ~46 tok/s writing, ~610 tok/s reading |
+
+llama-swap starts the engine a request names, stops the other one (one GPU, one model at a time), and unloads after 30 idle
+minutes. Its web UI (`/ui`) shows what is loaded and has an unload button. Open WebUI, scripts and notebooks use the
+OpenAI-compatible API at `/v1` with the API key. No Docker socket is mounted: llama-swap only starts processes inside this
+container.
+
+## Images
+
+| Tag | For | Strata engine | llama.cpp |
+|---|---|---|---|
+| `bstottle42/llm-stack:cuda12` | Pascal (GTX 10, Quadro P) up to Ada (RTX 40) | CUDA 12.9 engine, sm_60 to sm_89 | CUDA 12.8 build |
+| `bstottle42/llm-stack:cuda13` | RTX 20 and newer; **required** for RTX 50 / RTX PRO Blackwell | CUDA 13 engine (Strata's standard) | CUDA 13 build |
+
+Unraid templates cannot look at the GPU, so the tag is chosen in the template's **Repository** field (default `:cuda12`).
+On an RTX 20/30/40 either works; `:cuda13` is the path Strata tests most. Driver: 575+ for `:cuda12`, 580+ for `:cuda13`.
+
+## Settings per machine
+
+The template's defaults are safe anywhere: no CPU pinning, and llama.cpp's threads and expert cache detected at start
+(`auto`: physical cores the container may use; GPU memory minus 8 GiB). Strata sizes itself to the card. Tuned values:
+
+| Setting (template field) | SuperTower: Quadro P5000 16 GB, 2 × E5-2660 v4 | 4070 box: RTX 4070 12 GB, E5-2630 v4 |
+|---|---|---|
+| Repository | `bstottle42/llm-stack:cuda12` | `bstottle42/llm-stack:cuda13` (or `:cuda12`) |
+| CPU pinning / CPUset | cores 14-27 (socket 1, where the GPU is) | none (one socket) |
+| Extra Parameters: add | `--cpuset-mems=1` | nothing |
+| llama.cpp threads | `14` (auto gives the same when pinned) | `auto` (10) |
+| llama.cpp expert cache (MiB) | `8192` (tested; auto gives the same) | `auto` (4096); raise while VRAM stays under ~11.5 GB |
+| Allowed host names | `SuperTower` (+ Tailscale name) | that server's name |
+
+Pinning matters only on dual-socket machines: find the GPU's socket with
+`cat /sys/bus/pci/devices/0000:<bus>/numa_node` (bus from `nvidia-smi`) and its cores with `lscpu | grep "NUMA node"`.
+On a 64 GB machine, a model start loads ~36 GB into RAM; leave room for Unraid and other containers.
+
+## Layout on the server
+
+```
+/mnt/cache/appdata/llm-stack/
+├── models/qwen4-35b-a3b/
+│   ├── UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-0000{1,2}-of-00002.gguf   (mounted read-only at /models)
+│   └── MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf                                (llama.cpp's draft layer)
+├── strata/    (/data: Strata's prepared files, its own MTP drafter, engines, presets, logs)
+└── config/    (/config: llama-swap.yaml)
+```
+
+Everything is on the cache pool path (`/mnt/cache/...`): `/mnt/user` goes through Unraid's FUSE layer, which is slower for 36 GB
+model loads.
+
+## First install
+
+1. **Models** (on the Unraid host): `bash migrate-models.sh`. It creates the folders, hard-links the model files out of the
+   old Hugging Face cache (instant, no extra space), offers a SHA-256 check, and offers to delete the old ggml-org Q4_K_M model.
+2. **Container:** add this repository once under Settings → Docker → Template Repositories
+   (`https://github.com/bstottle/unraid-templates`), then Docker tab → Add Container → pick **llm-stack** in the Template list.
+   Or copy the XML directly:
+   `wget -O /boot/config/plugins/dockerMan/templates-user/my-llm-stack.xml https://raw.githubusercontent.com/bstottle/unraid-templates/main/llm-stack/llm-stack.xml`.
+   Set the API key (`openssl rand -hex 24`), check the port (default 8089), Apply.
+3. **Strata, once:** `docker exec -it llm-stack strata-setup`. This checks the model files once, builds Strata's MTP drafter
+   (~0.9 GB download from Qwen's repo, once), installs the Qwen4 engine into `/data/components` and saves the preset `mtp`.
+4. **Open WebUI:** add an OpenAI connection `http://<server-ip>:8089/v1` with the same key. Both models appear in its list.
+5. **Old test folders:** when everything works, `docker rm -f qwen4-test strata-test` and `bash migrate-models.sh --cleanup`.
+
+## Why starts are fast
+
+- llama-swap runs Strata with `strata serve --profile launch-mtp`: the saved setup, in the foreground. Unlike `strata launch`,
+  it does not re-check the model files and never downloads anything. Only `strata-setup` does those, once.
+- Strata's engines live in `/data/components`, not inside the container, so a new container or a new image does not download
+  the Qwen4 engine again. The entrypoint copies the image's engines there once per image version.
+- What a model start still costs is reading the weights into RAM and VRAM (about a minute), which no setting avoids.
+
+## Keeping docker.img small
+
+Everything that grows lives in appdata: model files (`/models`), Strata's engines, prepared files, drafter, state, home folder
+and temp files (`/data`), and the config (`/config`). Inside the container only the image itself takes space. The container's
+log is capped at 3 × 50 MB by the template's `--log-opt` settings.
+
+Check it any time:
+
+```bash
+docker ps -s --filter name=llm-stack      # SIZE = written inside the container; should stay in the MB range
+docker system df                          # images, containers and build cache in docker.img
+```
+
+The entrypoint also warns in the container log if more than 500 MB have been written inside the container. If you see that,
+`docker exec llm-stack du -xh -d2 /opt /root /tmp | sort -h | tail` shows where.
+
+After switching to llm-stack, the separate images from testing can go:
+`docker image rm ghcr.io/ggml-org/llama.cpp:server-cuda`. Keep or remove the `ghcr.io/niko1221/strata` image as you like:
+llm-stack is built on it, so identical layers are stored only once.
+
+## Updates
+
+Versions are pinned in `Dockerfile` (`STRATA_TAG_CUDA12/13`, `LLAMA_CPP_TAG_CUDA12/13`, `LLAMA_SWAP_VERSION`). Renovate opens
+one pull request per project (the CUDA 12 and 13 pins move together); the workflow builds and smoke-tests both variants (no GPU
+in CI: binaries, libraries, config, auth). Merging pushes `:cuda12` and `:cuda13`, plus a tag per variant naming all versions,
+e.g. `cuda12-strata-0.2.28_llama-b13043_swap-v280`. Unraid shows "update ready"; to roll back, put the previous version tag in
+the template's Repository field.
+
+After a **Strata** update: if `qwen4-strata` fails to start, run `strata-setup` again, then re-run the code benchmark.
+
+Pascal needs CUDA 12. If an upstream project stops publishing CUDA 12 builds, Renovate's pull request will fail the build and the
+pinned versions keep working.
+
+## Repository secrets
+
+- `DOCKERHUB_USERNAME` and `DOCKERHUB_TOKEN`: a Docker Hub personal access token with Read & Write repository access
+  (Cloud Sandboxes off).
+- `RENOVATE_TOKEN`: a GitHub fine-grained personal access token for **this repository only**, with Contents, Pull requests,
+  Issues and Workflows set to Read and write. Renovate runs self-hosted in `.github/workflows/renovate.yml` (daily, or Actions →
+  renovate → Run workflow); no Renovate/Mend app is installed. Fine-grained tokens expire: note the date and renew it.

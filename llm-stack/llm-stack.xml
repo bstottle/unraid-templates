@@ -1,0 +1,41 @@
+<?xml version="1.0"?>
+<Container version="2">
+  <Name>llm-stack</Name>
+  <Repository>bstottle42/llm-stack:cuda12</Repository>
+  <Registry>https://hub.docker.com/r/bstottle42/llm-stack</Registry>
+  <Network>bridge</Network>
+  <MyIP/>
+  <Shell>bash</Shell>
+  <Privileged>false</Privileged>
+  <Support>https://github.com/bstottle/unraid-templates/tree/main/llm-stack</Support>
+  <Project>https://github.com/bstottle/unraid-templates/tree/main/llm-stack</Project>
+  <Overview>llama-swap in front of Strata and llama.cpp in one container, for one NVIDIA GPU.&#xD;
+&#xD;
+Pick a model in any OpenAI-compatible client (Open WebUI, scripts) or in the llama-swap web UI; llama-swap starts that engine and stops the other, and unloads after the idle timeout. No Docker socket is needed.&#xD;
+&#xD;
+IMAGE TAG (Repository field): :cuda12 for Pascal / GTX 10 / Quadro P-series up to RTX 40 (Ada). :cuda13 for RTX 20 and newer, and required for RTX 50 / RTX PRO Blackwell.&#xD;
+&#xD;
+Defaults are safe on any machine: no CPU pinning, threads and expert cache detected at start. The README lists tuned values per machine.&#xD;
+&#xD;
+Models are read from a folder you fill once (migrate-models.sh). Strata needs a one-time setup: docker exec -it llm-stack strata-setup</Overview>
+  <Category>AI: Tools: Status:Beta</Category>
+  <WebUI>http://[IP]:[PORT:8080]/ui</WebUI>
+  <TemplateURL>https://raw.githubusercontent.com/bstottle/unraid-templates/main/llm-stack/llm-stack.xml</TemplateURL>
+  <Icon>https://raw.githubusercontent.com/mostlygeek/llama-swap/main/ui/public/favicon-96x96.png</Icon>
+  <ExtraParams>--runtime=nvidia --ulimit memlock=-1:-1 --shm-size=2g --stop-timeout=120 --log-opt max-size=50m --log-opt max-file=3</ExtraParams>
+  <PostArgs/>
+  <CPUset/>
+  <DonateText/>
+  <DonateLink/>
+  <Requires>The Nvidia-Driver plugin: driver 575 or newer for :cuda12, 580 or newer for :cuda13. Optional CPU pinning (dual-socket servers): pin the cores of the socket the GPU is attached to (CPU Pinning, or the CPUset field) and add --cpuset-mems=N to Extra Parameters, N = that socket's NUMA node (cat /sys/bus/pci/devices/0000:BUS/numa_node). SuperTower: cores 14-27, --cpuset-mems=1.</Requires>
+  <Config Name="WebUI / API port" Target="8080" Default="8089" Mode="tcp" Description="Host port for llama-swap: web UI at /ui, OpenAI-compatible API at /v1. (8080 is already used on SuperTower.)" Type="Port" Display="always" Required="true" Mask="false">8089</Config>
+  <Config Name="Models" Target="/models" Default="/mnt/cache/appdata/llm-stack/models" Mode="ro" Description="Model files, read-only. Layout: qwen4-35b-a3b/UD-Q4_K_XL/*.gguf and qwen4-35b-a3b/MTP/*.gguf (migrate-models.sh makes it). Keep it on the cache pool path, not /mnt/user." Type="Path" Display="always" Required="true" Mask="false">/mnt/cache/appdata/llm-stack/models</Config>
+  <Config Name="Strata data" Target="/data" Default="/mnt/cache/appdata/llm-stack/strata" Mode="rw" Description="Strata's prepared files, MTP drafter, engines, presets, logs and temp files (a few GB)." Type="Path" Display="always" Required="true" Mask="false">/mnt/cache/appdata/llm-stack/strata</Config>
+  <Config Name="Config" Target="/config" Default="/mnt/cache/appdata/llm-stack/config" Mode="rw" Description="llama-swap.yaml lives here (written on first start; edit it to add models)." Type="Path" Display="always" Required="true" Mask="false">/mnt/cache/appdata/llm-stack/config</Config>
+  <Config Name="API key" Target="LLM_API_KEY" Default="" Mode="" Description="Required. Clients send it as 'Authorization: Bearer KEY'. Make one with: openssl rand -hex 24" Type="Variable" Display="always" Required="true" Mask="true"/>
+  <Config Name="llama.cpp threads" Target="LLM_THREADS" Default="auto" Mode="" Description="auto = the physical cores this container may use (follows CPU pinning). Or a number. Tuned: SuperTower (pinned to 14-27) 14; 4070 box (E5-2630 v4) 10." Type="Variable" Display="always" Required="false" Mask="false">auto</Config>
+  <Config Name="llama.cpp expert cache (MiB)" Target="LLM_MOE_CACHE_MIB" Default="auto" Mode="" Description="GPU memory for the most-used experts. auto = GPU memory minus 8192 MiB (16 GB card: 8192, 12 GB: 4096). Raise it while nvidia-smi stays under ~15.5 GB used on 16 GB. Tested: P5000 8192." Type="Variable" Display="always" Required="false" Mask="false">auto</Config>
+  <Config Name="Allowed host names" Target="STRATA_ALLOWED_HOSTS" Default="SuperTower" Mode="" Description="Host names clients use to reach this server (comma-separated, e.g. SuperTower,supertower.your-tailnet.ts.net). Requests by IP address always work. Strata answers 403 to other names." Type="Variable" Display="always" Required="false" Mask="false">SuperTower</Config>
+  <Config Name="NVIDIA_VISIBLE_DEVICES" Target="NVIDIA_VISIBLE_DEVICES" Default="all" Mode="" Description="GPU(s) for the container: all, or a GPU UUID from nvidia-smi -L." Type="Variable" Display="advanced" Required="true" Mask="false">all</Config>
+  <Config Name="NVIDIA_DRIVER_CAPABILITIES" Target="NVIDIA_DRIVER_CAPABILITIES" Default="compute,utility" Mode="" Description="Leave as is." Type="Variable" Display="advanced" Required="true" Mask="false">compute,utility</Config>
+</Container>

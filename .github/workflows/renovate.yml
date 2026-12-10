@@ -1,0 +1,36 @@
+name: renovate
+
+# Self-hosted Renovate: the open-source bot running on GitHub's runners for this repository only (no Mend app or account).
+# It reads renovate.json and opens pull requests when a pinned version changes; those PRs run the llm-stack build and tests.
+#
+# Needs the repository secret RENOVATE_TOKEN: a fine-grained personal access token limited to this repository with
+# Contents, Pull requests, Issues and Workflows set to Read and write (Metadata: Read is added automatically).
+# A token is needed instead of the built-in GITHUB_TOKEN because PRs opened with GITHUB_TOKEN do not trigger workflows,
+# so the build and tests would never run on Renovate's PRs.
+
+on:
+  schedule:
+    - cron: "17 7 * * *"   # daily, 07:17 UTC (02:17 in Detroit)
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: renovate
+  cancel-in-progress: false
+
+jobs:
+  renovate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Self-hosted Renovate
+        uses: renovatebot/github-action@v46.2.1
+        with:
+          token: ${{ secrets.RENOVATE_TOKEN }}
+        env:
+          RENOVATE_REPOSITORIES: ${{ github.repository }}
+          RENOVATE_ONBOARDING: "false"
+          RENOVATE_REQUIRE_CONFIG: "required"
+          LOG_LEVEL: info

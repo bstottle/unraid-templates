@@ -1,0 +1,51 @@
+# llm-stack default llama-swap config. Copied to /config/llama-swap.yaml on first start; edit that copy (reloaded on change).
+# Docs: https://github.com/mostlygeek/llama-swap/blob/main/docs/config.example.yaml
+#
+# Only one model runs at a time (llama-swap's default): requesting the other one stops the first and frees the GPU.
+
+# Loading 36 GB into RAM plus the GPU takes a minute or two; give it room.
+healthCheckTimeout: 900
+logLevel: info
+
+# Unload a model after 30 idle minutes, so the GPU is free again. 0 = never.
+globalTTL: 1800
+
+# Every request needs this key (Authorization: Bearer <key>). It comes from the container's LLM_API_KEY.
+apiKeys:
+  - "${env.LLM_API_KEY}"
+
+macros:
+  qwen4: /models/qwen4-35b-a3b
+
+models:
+  # Strata + MTP: ~66 tok/s on code on the Quadro P5000 (measured). Needs a one-time `strata-setup` in the container.
+  # `strata serve` starts the saved setup in the foreground and never re-checks the model files or downloads.
+  qwen4-strata:
+    name: "Qwen4 35B-A3B (Strata + MTP)"
+    description: "Fastest. Strata engine, MTP drafter, 32K context."
+    cmd: strata serve --profile launch-mtp --host 127.0.0.1 --port ${PORT}
+    checkEndpoint: /health
+    unloadTimeout: 60
+    aliases:
+      - qwen4
+
+  # llama.cpp + MTP: ~46 tok/s on code on the P5000 (measured). No setup needed. Also the place to add other models.
+  # Threads and expert cache come from the container's LLM_THREADS and LLM_MOE_CACHE_MIB (the template's settings; "auto"
+  # detects them at start). To fix a value in this file instead, replace the env macro with a number.
+  qwen4-llamacpp:
+    name: "Qwen4 35B-A3B (llama.cpp + MTP)"
+    description: "Fallback engine. llama.cpp, MTP draft depth 2, expert cache, 32K context."
+    env:
+      - "LD_LIBRARY_PATH=/opt/llama:/opt/llama/cuda"
+    cmd: |
+      /opt/llama/llama-server
+      --host 127.0.0.1 --port ${PORT}
+      -m ${qwen4}/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf
+      -md ${qwen4}/MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf -ngld 99
+      --spec-type draft-mtp --spec-draft-n-max 2
+      -ngl 999 --cpu-moe --load-mode none --lazy-mode off
+      --moe-cache-mib ${env.LLM_MOE_CACHE_MIB} --moe-cache-cpu-share 0.5
+      -ub 2048 -b 2048 -c 32768
+      -fa on --jinja -np 1 -t ${env.LLM_THREADS} -tb ${env.LLM_THREADS}
+    checkEndpoint: /health
+    unloadTimeout: 30
