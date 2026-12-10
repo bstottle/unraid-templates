@@ -74,7 +74,7 @@ jobs:
           docker run --rm "$img" sh -n /usr/local/bin/llm-stack-entrypoint
           docker run --rm "$img" sh -n /usr/local/bin/strata-setup
           # llama-swap starts with the default config ("auto" settings, no GPU) and answers; no model is loaded
-          docker run -d --name t -e LLM_API_KEY=test -p 18080:8080 "$img"
+          docker run -d --name "smoke-${{ matrix.variant }}" -e LLM_API_KEY=test -p 18080:8080 "$img"
           for i in $(seq 1 30); do
             curl -fs -H "Authorization: Bearer test" http://127.0.0.1:18080/v1/models && break
             sleep 2
@@ -82,9 +82,9 @@ jobs:
           curl -fs -H "Authorization: Bearer test" http://127.0.0.1:18080/v1/models | grep -q qwen4-strata
           code=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:18080/v1/models)
           test "$code" = 401   # no key: refused
-          docker logs t
-          docker logs t 2>&1 | grep -q "threads, 1024 MiB expert cache"
-          docker rm -f t
+          docker logs "smoke-${{ matrix.variant }}"
+          docker logs "smoke-${{ matrix.variant }}" 2>&1 | grep -q "threads, 1024 MiB expert cache"
+          docker rm -f "smoke-${{ matrix.variant }}"
 
       - name: Log in to Docker Hub
         if: github.event_name != 'pull_request'
