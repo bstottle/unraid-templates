@@ -1,0 +1,55 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "extends": [
+    "config:recommended"
+  ],
+  "dependencyDashboard": true,
+  "prHourlyLimit": 2,
+  "customManagers": [
+    {
+      "customType": "regex",
+      "description": "Pinned upstream versions in llm-stack/Dockerfile (the '# renovate:' comment above each ARG)",
+      "managerFilePatterns": [
+        "/^llm-stack/Dockerfile$/"
+      ],
+      "matchStrings": [
+        "# renovate: datasource=(?<datasource>\\S+) depName=(?<depName>\\S+)( versioning=(?<versioning>\\S+))?\\s+ARG \\w+=(?<currentValue>\\S+)"
+      ]
+    }
+  ],
+  "packageRules": [
+    {
+      "description": "Strata changes defaults between releases: re-run the benchmark after merging",
+      "matchDepNames": [
+        "ghcr.io/niko1221/strata"
+      ],
+      "labels": [
+        "strata"
+      ],
+      "prBodyNotes": [
+        "After deploying: run the 5-prompt code benchmark and compare with the previous ~66 tok/s."
+      ],
+      "groupName": "Strata (cuda12 + cuda13)"
+    },
+    {
+      "description": "llama.cpp publishes a build almost every day; batch them weekly",
+      "matchDepNames": [
+        "ghcr.io/ggml-org/llama.cpp"
+      ],
+      "schedule": [
+        "before 6am on monday"
+      ],
+      "groupName": "llama.cpp (cuda12 + cuda13)"
+    },
+    {
+      "description": "The Dockerfile's own FROM lines use the ARGs above; do not let the dockerfile manager touch them separately",
+      "matchManagers": [
+        "dockerfile"
+      ],
+      "matchFileNames": [
+        "llm-stack/Dockerfile"
+      ],
+      "enabled": false
+    }
+  ]
+}

@@ -1,0 +1,100 @@
+#!/bin/sh
+# llm-stack entrypoint: prepare /data and /config, then run llama-swap in the foreground (tini is PID 1 and forwards docker stop).
+#
+#   docker run ... llm-stack                  run llama-swap (default)
+#   docker run ... llm-stack strata ...       run a strata command instead
+#   docker run ... llm-stack sh               a shell
+set -eu
+
+say()  { printf '[llm-stack] %s\n' "$*"; }
+die()  { printf '[llm-stack] ERROR: %s\n' "$*" >&2; exit 1; }
+
+if [ "$#" -gt 0 ]; then
+  exec "$@"
+fi
+
+[ -n "${LLM_API_KEY:-}" ] || die "LLM_API_KEY is not set. Set it in the template (every client sends it as 'Authorization: Bearer <key>')."
+
+mkdir -p /data/state /data/home /data/install /data/config /data/Strata-data /data/tmp /config 2>/dev/null \
+  || die "/data or /config is not writable. Check the template's paths."
+# Temp files left by an interrupted download or setup (older than a day) are removed at start.
+find /data/tmp -mindepth 1 -mtime +1 -delete 2>/dev/null || true
+
+# Warn if anything large has been written inside the container (that space is in docker.img, not appdata).
+inside=$(du -sxm /opt /root /tmp /var/tmp 2>/dev/null | awk '{s+=$1} END {print s+0}')
+baseline=$(cat /opt/llm-stack/baseline-mb 2>/dev/null || echo 0)
+if [ "$baseline" -gt 0 ] && [ $((inside - baseline)) -gt 500 ]; then
+  say "WARNING: about $((inside - baseline)) MB were written inside the container since the image was built."
+  say "         That space is in docker.img. See the README section 'Keeping docker.img small'."
+fi
+
+# ---- Strata engines live in /data/components so downloaded engines survive new containers -------------------------------
+IMAGE_COMPONENTS=/opt/strata/components
+COMPONENTS="${STRATA_COMPONENTS_DIR:-/data/components}"
+STAMP="$COMPONENTS/.seeded-from"
+WANT=$(cat /opt/llm-stack/versions 2>/dev/null || echo unknown)
+if [ ! -f "$STAMP" ] || [ "$(cat "$STAMP")" != "$WANT" ]; then
+  say "Seeding Strata engines from this image into $COMPONENTS (once per image version)."
+  mkdir -p "$COMPONENTS"
+  # -a keeps permissions and links; existing files of the same name are replaced by the image's, extra engines Strata
+  # downloaded earlier (for example the Qwen4 engine) stay.
+  cp -a "$IMAGE_COMPONENTS/." "$COMPONENTS/"
+  printf '%s\n' "$WANT" > "$STAMP"
+fi
+
+# ---- llama.cpp settings (used as ${env.LLM_THREADS} and ${env.LLM_MOE_CACHE_MIB} in llama-swap.yaml) ------------------
+PY=/opt/strata/terminal/python/bin/python3
+is_number() { case "$1" in ''|*[!0-9]*) return 1 ;; *) return 0 ;; esac; }
+for v in LLM_THREADS LLM_MOE_CACHE_MIB; do
+  eval "val=\${$v:-auto}"
+  if [ "$val" != auto ] && ! is_number "$val"; then say "$v='$val' is not a number or 'auto'; using auto."; fi
+done
+
+# Threads: "auto" = the physical cores this container may use (respects the template's CPU pinning; hyperthreads not counted).
+if ! is_number "${LLM_THREADS:-}"; then
+  LLM_THREADS=$("$PY" - <<'EOF'
+import os
+cores = set()
+for c in os.sched_getaffinity(0):
+    base = f"/sys/devices/system/cpu/cpu{c}/topology/"
+    try:
+        cores.add((open(base + "physical_package_id").read().strip(), open(base + "core_id").read().strip()))
+    except OSError:
+        cores.add(("cpu", c))
+print(max(1, len(cores)))
+EOF
+  ) || LLM_THREADS=4
+fi
+
+# Expert cache: "auto" = GPU memory minus 8 GiB for the rest of the model, the MTP layer, the cache and buffers
+# (8192 MiB on a 16 GB card was measured to work; on 12 GB this gives 4096). Minimum 1024.
+if ! is_number "${LLM_MOE_CACHE_MIB:-}"; then
+  vram=$(nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits 2>/dev/null | head -1 | tr -dc '0-9')
+  if is_number "${vram:-}"; then
+    LLM_MOE_CACHE_MIB=$((vram - 8192))
+    [ "$LLM_MOE_CACHE_MIB" -ge 1024 ] || LLM_MOE_CACHE_MIB=1024
+  else
+    say "Could not read the GPU's memory size; using an expert cache of 1024 MiB."
+    LLM_MOE_CACHE_MIB=1024
+  fi
+fi
+export LLM_THREADS LLM_MOE_CACHE_MIB
+say "llama.cpp: ${LLM_THREADS} threads, ${LLM_MOE_CACHE_MIB} MiB expert cache (set LLM_THREADS / LLM_MOE_CACHE_MIB to override)."
+
+# ---- llama-swap config: copy the default on first start, never overwrite yours -----------------------------------------
+CONFIG="${LLM_STACK_CONFIG:-/config/llama-swap.yaml}"
+if [ ! -f "$CONFIG" ]; then
+  cp /opt/llm-stack/llama-swap.default.yaml "$CONFIG"
+  say "Wrote the default config to $CONFIG. Edit it there; it is reloaded on change."
+fi
+
+# ---- one-time Strata setup reminder --------------------------------------------------------------------------------------
+if ! strata serve --profile launch-mtp --plan --quiet >/dev/null 2>&1; then
+  say "Strata is not set up yet: the 'qwen4-strata' model will fail until you run, once:"
+  say "    docker exec -it <this container> strata-setup"
+  say "The 'qwen4-llamacpp' model works without it."
+fi
+
+say "Versions: $(tr '\n' ' ' < /opt/llm-stack/versions)"
+say "llama-swap on port ${LLM_STACK_PORT:-8080}: UI at /ui, OpenAI API at /v1"
+exec /usr/local/bin/llama-swap --config "$CONFIG" --listen ":${LLM_STACK_PORT:-8080}" --watch-config
