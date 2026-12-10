@@ -4,7 +4,9 @@
     "config:recommended"
   ],
   "gitAuthor": "Renovate (bstottle) <130258976+bstottle@users.noreply.github.com>",
-  "dependencyDashboard": true,
+  "dependencyDashboard": {
+    "enabled": true
+  },
   "prHourlyLimit": 2,
   "customManagers": [
     {
