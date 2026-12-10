@@ -67,7 +67,7 @@ COPY rootfs/ /
 COPY config/llama-swap.yaml /opt/llm-stack/llama-swap.default.yaml
 
 # Fail the build if llama-server or a ggml backend cannot find a library (the GPU driver's libcuda comes from the host).
-RUN set -e; chmod 0755 /usr/local/bin/llm-stack-entrypoint /usr/local/bin/strata-setup /usr/local/bin/llm-stack-health; \
+RUN set -e; chmod 0755 /usr/local/bin/llm-stack-entrypoint /usr/local/bin/strata-setup /usr/local/bin/llm-stack-health /usr/local/bin/llm-stack-model; \
     miss=$(for f in /opt/llama/llama-server /opt/llama/*.so; do \
              LD_LIBRARY_PATH=/opt/llama:/opt/llama/cuda ldd "$f" 2>/dev/null | grep 'not found' | grep -vE 'libcuda\.so|libnvidia' | sed "s|^|$(basename "$f"): |"; \
            done | sort -u); \

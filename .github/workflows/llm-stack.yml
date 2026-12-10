@@ -73,6 +73,7 @@ jobs:
           docker run --rm -e LD_LIBRARY_PATH=/opt/llama:/opt/llama/cuda "$img" /opt/llama/llama-server --version
           docker run --rm "$img" sh -n /usr/local/bin/llm-stack-entrypoint
           docker run --rm "$img" sh -n /usr/local/bin/strata-setup
+          docker run --rm "$img" llm-stack-model --help >/dev/null
           # llama-swap starts with the default config ("auto" settings, no GPU) and answers; no model is loaded
           docker run -d --name "smoke-${{ matrix.variant }}" -e LLM_API_KEY=test -p 18080:8080 "$img"
           for i in $(seq 1 30); do
