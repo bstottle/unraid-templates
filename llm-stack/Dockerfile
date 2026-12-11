@@ -17,7 +17,7 @@ ARG LLAMA_CPP_TAG_CUDA12=server-cuda12-b13186
 # renovate: datasource=docker depName=ghcr.io/ggml-org/llama.cpp versioning=regex:^server-cuda13-b(?<major>\d+)$
 ARG LLAMA_CPP_TAG_CUDA13=server-cuda13-b13186
 # renovate: datasource=github-releases depName=mostlygeek/llama-swap
-ARG LLAMA_SWAP_VERSION=v280
+ARG LLAMA_SWAP_VERSION=v281
 
 # ---- upstream images for each variant (BuildKit only pulls the ones the chosen variant uses) ------------------------------
 FROM ghcr.io/niko1221/strata:${STRATA_TAG_CUDA12} AS strata-cuda12
