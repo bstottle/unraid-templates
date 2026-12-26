@@ -9,9 +9,9 @@
 ARG CUDA_VARIANT=cuda12
 
 # renovate: datasource=docker depName=ghcr.io/niko1221/strata versioning=regex:^(?<major>\d+)\.(?<minor>\d+)\.(?<patch>\d+)(\.(?<build>\d+))?-cuda12$
-ARG STRATA_TAG_CUDA12=0.2.42-cuda12
+ARG STRATA_TAG_CUDA12=0.2.44-cuda12
 # renovate: datasource=docker depName=ghcr.io/niko1221/strata versioning=regex:^(?<major>\d+)\.(?<minor>\d+)\.(?<patch>\d+)(\.(?<build>\d+))?-cuda13$
-ARG STRATA_TAG_CUDA13=0.2.42-cuda13
+ARG STRATA_TAG_CUDA13=0.2.44-cuda13
 # renovate: datasource=docker depName=ghcr.io/ggml-org/llama.cpp versioning=regex:^server-cuda12-b(?<major>\d+)$
 ARG LLAMA_CPP_TAG_CUDA12=server-cuda12-b13642
 # renovate: datasource=docker depName=ghcr.io/ggml-org/llama.cpp versioning=regex:^server-cuda13-b(?<major>\d+)$
