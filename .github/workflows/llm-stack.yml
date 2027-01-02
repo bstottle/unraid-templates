@@ -15,6 +15,9 @@ on:
 #
 # Needs two repository secrets for pushing to Docker Hub: DOCKERHUB_USERNAME and DOCKERHUB_TOKEN (Read & Write).
 # Pull requests (including Renovate's) only build and test; nothing is pushed.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 env:
   IMAGE: docker.io/bstottle42/llm-stack
 
