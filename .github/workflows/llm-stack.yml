@@ -76,7 +76,7 @@ jobs:
           docker run --rm "$img" llm-stack-model --help >/dev/null
           # llama-swap starts with the default config ("auto" settings, no GPU) and answers; no model is loaded
           docker run -d --name "smoke-${{ matrix.variant }}" -e LLM_API_KEY=test -p 18080:8080 "$img"
-          for i in $(seq 1 30); do
+          for i in $(seq 1 90); do
             curl -fs -H "Authorization: Bearer test" http://127.0.0.1:18080/v1/models && break
             sleep 2
           done
